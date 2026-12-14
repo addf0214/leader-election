@@ -1,6 +1,8 @@
-# Leader Election
+# Kubernetes Leader Election for Node.js and TypeScript
 
-Leader election for Node.js services using Kubernetes [Lease objects](https://kubernetes.io/docs/concepts/architecture/leases/). Written in TypeScript, with no framework dependency.
+`leader-election` provides Kubernetes-native leader election for Node.js and TypeScript using [Lease objects](https://kubernetes.io/docs/concepts/architecture/leases/) and `@kubernetes/client-node`, with no framework dependency.
+
+Use it when one replica should run scheduled jobs or other background work while the remaining replicas wait to take over.
 
 ## Features
 

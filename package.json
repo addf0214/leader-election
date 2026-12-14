@@ -1,7 +1,7 @@
 {
   "name": "leader-election",
   "version": "2.0.0",
-  "description": "Lightweight leader-election utility for Node.js services on Kubernetes, powered by Lease objects.",
+  "description": "Kubernetes-native leader election for Node.js and TypeScript using Lease objects and @kubernetes/client-node.",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "engines": {
@@ -23,6 +23,14 @@
   "keywords": [
     "leader-election",
     "kubernetes",
+    "k8s",
+    "kubernetes-leader-election",
+    "typescript",
+    "nodejs",
+    "lease",
+    "client-node",
+    "distributed-systems",
+    "high-availability",
     "cluster",
     "distributed"
   ],
