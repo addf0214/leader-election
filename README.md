@@ -48,6 +48,8 @@ Register listeners before calling `initialize()`. Call it once per instance; sub
 
 The leader renews its lease on a timer and gives up leadership on renewal failure or expiry. Watch notifications detect lease changes sooner, while periodic retries handle expiry and Watch interruptions. Each instance has a unique identity, including when processes share a hostname.
 
+Followers measure how long the Lease's election record has remained unchanged using a local monotonic clock, tolerating fixed clock offsets between nodes. A newly started follower waits a full lease duration after first observing a held Lease, even if its timestamps appear expired. An empty or released Lease can be acquired immediately.
+
 ## Options
 
 | Option | Default | Description |

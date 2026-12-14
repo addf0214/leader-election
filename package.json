@@ -1,6 +1,6 @@
 {
   "name": "leader-election",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Kubernetes-native leader election for Node.js and TypeScript using Lease objects and @kubernetes/client-node.",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

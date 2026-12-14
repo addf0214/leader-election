@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.1] - 2026-12-14
+
+### Fixed
+
+- Use local monotonic observation time for follower takeover to tolerate fixed clock offsets between nodes. A newly started follower waits a full lease duration after first observing a held Lease.
+
+### Changed
+
+- Clarify the Kubernetes, Node.js, and TypeScript focus in the README and npm metadata, and expand package keywords.
+
 ## [2.0.0] - 2026-11-20
 
 ### Changed

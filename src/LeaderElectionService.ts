@@ -36,6 +36,8 @@ export class LeaderElectionService {
     private isLeader = false;
     private electionInProgress = false;
     private leaseUpdateVersion = 0;
+    private observedLease = "";
+    private observedLeaseTime = 0;
     private stopped = false;
     private initialized = false;
     private watchRequest: { abort(): void } | null = null;
@@ -135,7 +137,7 @@ export class LeaderElectionService {
         try {
             let lease: V1Lease = await this.getLease();
             if (this.stopped || version !== this.leaseUpdateVersion) return;
-            if (this.isLeaseExpired(lease) || !lease.spec?.holderIdentity || this.isLeaseHeldByUs(lease)) {
+            if (this.canAcquireLease(lease)) {
                 this.logger.info("Lease expired or not held. Attempting to become leader...");
                 lease = await this.acquireLease(lease);
             }
@@ -219,6 +221,19 @@ export class LeaderElectionService {
         const body = await this.kubeClient.createNamespacedLease({ namespace: this.namespace, body: lease }, this.requestOptions);
         this.logger.info("Successfully created lease");
         return body;
+    }
+
+    private canAcquireLease(lease: V1Lease): boolean {
+        const record = JSON.stringify([lease.metadata?.uid, lease.spec]);
+        const now = performance.now();
+        // Repeated reads and metadata-only updates do not extend the wait.
+        if (record !== this.observedLease) {
+            this.observedLease = record;
+            this.observedLeaseTime = now;
+        }
+        const duration = lease.spec?.leaseDurationSeconds ?? this.durationInSeconds;
+        return !lease.spec?.holderIdentity || this.isLeaseHeldByUs(lease) ||
+            now - this.observedLeaseTime >= duration * 1000;
     }
 
     private getLeaseExpiryTime(lease: V1Lease): number {

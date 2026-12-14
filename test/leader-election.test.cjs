@@ -42,6 +42,173 @@ async function tick(t, milliseconds) {
     await new Promise(setImmediate);
 }
 
+function setupFollower(t, options = {}) {
+    const fixture = setup(t, false, options);
+    fixture.lease.spec.holderIdentity = 'other-pod';
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    fixture.advance = async milliseconds => {
+        now += milliseconds;
+        await tick(t, milliseconds);
+    };
+    return fixture;
+}
+
+for (const offset of [-15000, 15000]) {
+    test('follower takeover tolerates a clock offset of ' + offset + ' ms', async t => {
+        const fixture = setupFollower(t, { renewalInterval: 10000 });
+        const { service, lease } = fixture;
+        lease.spec.renewTime = new Date(Date.now() + offset);
+        await service.tryToBecomeLeader();
+        await fixture.advance(5000);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 0);
+
+        // Observe another renewal without relying on its absolute timestamp.
+        await fixture.advance(5000);
+        lease.spec.renewTime = new Date(Date.now() + offset);
+        await service.tryToBecomeLeader();
+        await fixture.advance(19999);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 0);
+        await fixture.advance(1);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 1);
+        assert.equal(service.isLeader, true);
+        await service.gracefulShutdown();
+    });
+}
+
+test('repeated reads, Watch notifications, and metadata updates do not postpone takeover', async t => {
+    const fixture = setupFollower(t);
+    const { service, lease } = fixture;
+    lease.spec.renewTime = new Date(0);
+    await service.tryToBecomeLeader();
+    assert.equal(fixture.writes, 0); // First observation waits even for an old Lease.
+    for (let i = 1; i <= 4; i++) {
+        await fixture.advance(500);
+        lease.metadata.resourceVersion = String(i);
+        lease.metadata.labels = { revision: String(i) };
+        service.handleLeaseUpdate(lease);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, i === 4 ? 1 : 0);
+    }
+    assert.equal(service.isLeader, true);
+    await service.gracefulShutdown();
+});
+
+for (const jump of [-60000, 60000]) {
+    test('follower waiting is unaffected by a wall clock jump of ' + jump + ' ms', async t => {
+        const fixture = setupFollower(t);
+        const { service } = fixture;
+        await service.tryToBecomeLeader();
+        await fixture.advance(1999);
+        t.mock.timers.setTime(Date.now() + jump);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 0);
+        await fixture.advance(1);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 1);
+        assert.equal(service.isLeader, true);
+        await service.gracefulShutdown();
+    });
+}
+
+for (const change of ['renewTime', 'holderIdentity', 'leaseDurationSeconds', 'uid']) {
+    test('an observed change to ' + change + ' restarts the follower wait', async t => {
+        const fixture = setupFollower(t);
+        const { service, lease } = fixture;
+        lease.metadata.uid = 'original-lease';
+        await service.tryToBecomeLeader();
+        await fixture.advance(1000);
+        if (change === 'uid') lease.metadata.uid = 'recreated-lease';
+        else if (change === 'renewTime') lease.spec.renewTime = new Date();
+        else if (change === 'holderIdentity') lease.spec.holderIdentity = 'third-pod';
+        else lease.spec.leaseDurationSeconds = 3;
+        await service.tryToBecomeLeader();
+        await fixture.advance(1000);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 0);
+        await fixture.advance(lease.spec.leaseDurationSeconds * 1000 - 1001);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 0);
+        await fixture.advance(1);
+        await service.tryToBecomeLeader();
+        assert.equal(fixture.writes, 1);
+        assert.equal(service.isLeader, true);
+        await service.gracefulShutdown();
+    });
+}
+
+test('a follower retries a takeover conflict without repeating the observation wait', async t => {
+    const fixture = setupFollower(t);
+    const { service, lease } = fixture;
+    lease.metadata.resourceVersion = '7';
+    service.kubeClient.readNamespacedLease = async () => ({
+        metadata: { ...lease.metadata }, spec: { ...lease.spec },
+    });
+    let writes = 0;
+    service.kubeClient.replaceNamespacedLease = async ({ body }) => {
+        assert.equal(body.metadata.resourceVersion, '7');
+        if (++writes === 1) throw Object.assign(new Error('Conflict'), { code: 409 });
+        return body;
+    };
+    await service.tryToBecomeLeader();
+    await fixture.advance(2000);
+    await service.tryToBecomeLeader();
+    assert.equal(writes, 1);
+    assert.equal(service.isLeader, false);
+    await service.tryToBecomeLeader();
+    assert.equal(writes, 2);
+    assert.equal(service.isLeader, true);
+    await service.gracefulShutdown();
+});
+
+test('follower retries acquire an unchanged Lease without Watch events', async t => {
+    const fixture = setupFollower(t);
+    const { service } = fixture;
+    await initializeInCluster(service);
+    await tick(t, 0);
+    await fixture.advance(1000);
+    assert.equal(fixture.writes, 0);
+    await fixture.advance(999);
+    assert.equal(fixture.writes, 0);
+    await fixture.advance(1);
+    assert.equal(fixture.writes, 1);
+    assert.equal(service.isLeader, true);
+    await service.gracefulShutdown();
+});
+
+test('a newer Watch ownership change invalidates an expired takeover read', async t => {
+    const fixture = setupFollower(t);
+    const { service, lease } = fixture;
+    await service.tryToBecomeLeader();
+    await fixture.advance(2000);
+    const stale = { ...lease, spec: { ...lease.spec } };
+    let finish;
+    service.kubeClient.readNamespacedLease = () => new Promise(resolve => { finish = resolve; });
+    const election = service.tryToBecomeLeader();
+    lease.spec.holderIdentity = 'third-pod';
+    lease.spec.renewTime = new Date();
+    service.handleLeaseUpdate(lease);
+    finish(stale);
+    await election;
+    assert.equal(fixture.writes, 0);
+    assert.equal(service.isLeader, false);
+
+    service.kubeClient.readNamespacedLease = async () => lease;
+    await service.tryToBecomeLeader();
+    assert.equal(fixture.writes, 0);
+    await fixture.advance(1999);
+    await service.tryToBecomeLeader();
+    assert.equal(fixture.writes, 0);
+    await fixture.advance(1);
+    await service.tryToBecomeLeader();
+    assert.equal(fixture.writes, 1);
+    assert.equal(service.isLeader, true);
+    await service.gracefulShutdown();
+});
+
 test('successful renewal repeats without Watch events', async t => {
     const fixture = setup(t);
     for (let i = 1; i <= 3; i++) {
