@@ -405,6 +405,87 @@ test('shutdown cancels follower retries and an already scheduled Watch reconnect
     assert.equal(service.watchRetryTimeout, null);
 });
 
+for (const status of [
+    { kind: 'Status', code: 410, reason: 'Expired', message: 'too old resource version' },
+    { kind: 'Status', metadata: {}, code: 500, reason: 'InternalError' },
+]) {
+    test('Watch ERROR ' + status.code + ' closes the stream and reconnects only once', async t => {
+        const errors = [];
+        const fixture = setup(t, false, {
+            logger: { info() {}, debug() {}, error(error) { errors.push(error); } },
+        });
+        const { service, lease } = fixture;
+        const subscriptions = [];
+        service.watch = { async watch(path, options, notify, done) {
+            const request = { notify, done, aborts: 0, abort() { this.aborts++; done(null); } };
+            subscriptions.push(request);
+            return request;
+        } };
+        await service.watchLeaseObject();
+        const first = subscriptions[0];
+        first.notify('ERROR', status);
+        assert.equal(first.aborts, 1);
+        assert.equal(service.watchRequest, null);
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0].error, status);
+
+        first.notify('ERROR', status);
+        first.done(new Error('stream closed after ERROR'));
+        first.notify('MODIFIED', lease);
+        await tick(t, 4999);
+        assert.equal(subscriptions.length, 1);
+        assert.equal(service.isLeader, false);
+        assert.equal(fixture.writes, 0);
+        await tick(t, 1);
+        assert.equal(subscriptions.length, 2);
+        assert.equal(service.watchRetryTimeout, null);
+        assert.equal(service.watchRequest, subscriptions[1]);
+
+        // Late callbacks from the old stream cannot affect the new subscription.
+        first.done(null);
+        first.notify('DELETED', lease);
+        await tick(t, 0);
+        assert.equal(service.watchRetryTimeout, null);
+        assert.equal(service.isLeader, false);
+        assert.equal(errors.length, 1);
+        lease.spec.holderIdentity = undefined;
+        subscriptions[1].notify('MODIFIED', lease);
+        await tick(t, 0);
+        assert.equal(service.isLeader, true);
+
+        await service.gracefulShutdown();
+        await tick(t, 10000);
+        assert.equal(subscriptions.length, 2);
+        assert.equal(first.aborts, 1);
+        assert.equal(subscriptions[1].aborts, 1);
+    });
+}
+
+for (const completion of ['ERROR', 'close']) {
+    test('Watch ' + completion + ' before connection completes does not retain a dead request', async t => {
+        const { service } = setup(t, false);
+        let finish;
+        let aborts = 0;
+        let watches = 0;
+        service.watch = { watch(path, options, notify, done) {
+            watches++;
+            if (completion === 'ERROR') notify('ERROR', { kind: 'Status', code: 410 });
+            else done(null);
+            return new Promise(resolve => { finish = resolve; });
+        } };
+        const opening = service.watchLeaseObject();
+        assert.notEqual(service.watchRetryTimeout, null);
+        finish({ abort() { aborts++; } });
+        await opening;
+        assert.equal(aborts, 1);
+        assert.equal(service.watchRequest, null);
+        await service.gracefulShutdown();
+        await tick(t, 10000);
+        assert.equal(watches, 1);
+        assert.equal(service.watchRetryTimeout, null);
+    });
+}
+
 test('shutdown does not create a missing Lease while releasing', async t => {
     const { service } = setup(t);
     let creates = 0;
@@ -666,6 +747,34 @@ test('SDK Watch sends a selector for the configured Lease', { timeout: 5000 }, a
     await service.gracefulShutdown();
     assert.equal(controller.signal.aborted, true);
     assert.equal(service.watchRequest, null);
+});
+
+test('SDK Watch ERROR closes an open HTTP stream and schedules recovery', { timeout: 5000 }, async t => {
+    const status = { kind: 'Status', metadata: {}, code: 410, reason: 'Expired' };
+    const errors = [];
+    let reportError;
+    let reportClose;
+    const reported = new Promise(resolve => { reportError = resolve; });
+    const closed = new Promise(resolve => { reportClose = resolve; });
+    const service = await setupHttpClient(t, (request, response) => {
+        response.on('close', reportClose);
+        response.setHeader('Content-Type', 'application/json');
+        response.flushHeaders();
+        // Keep the stream open: recovery must be triggered by ERROR, not EOF.
+        response.write(JSON.stringify({ type: 'ERROR', object: status }) + '\n' +
+            JSON.stringify({ type: 'MODIFIED', object: { metadata: { name: 'leader-election' } } }) + '\n');
+    }, { logger: { info() {}, debug() {}, error(error) { errors.push(error); reportError(); } } });
+    const updates = t.mock.method(service, 'handleLeaseUpdate', () => {});
+    await service.watchLeaseObject();
+    await reported;
+    await closed;
+    assert.equal(errors.length, 1);
+    assert.deepEqual(errors[0].error, status);
+    assert.equal(service.watchRequest, null);
+    assert.notEqual(service.watchRetryTimeout, null);
+    assert.equal(updates.mock.callCount(), 0);
+    await service.gracefulShutdown();
+    assert.equal(service.watchRetryTimeout, null);
 });
 
 test('SDK lease requests time out and subsequent requests can succeed', { timeout: 5000 }, async t => {

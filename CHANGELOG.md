@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Handle Watch `ERROR` events, including `410 Expired`, by logging the error, closing the stream, and reconnecting after five seconds. Ignore callbacks from ended streams and abort requests that finish opening after an error or closure.
+
 ## [2.0.1] - 2026-12-14
 
 ### Fixed

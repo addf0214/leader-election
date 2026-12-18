@@ -334,22 +334,36 @@ export class LeaderElectionService {
 
     private async watchLeaseObject() {
         if (this.stopped) return;
+        let request: { abort(): void } | null = null;
+        let ended = false;
         const reconnect = (error?: unknown) => {
-            if (this.stopped) return;
+            if (this.stopped || ended) return;
+            ended = true;
+            if (this.watchRequest === request) this.watchRequest = null;
+            request?.abort();
             if (error) {
                 this.logger.error({ message: "Lease watch failed; retrying in 5 seconds", error });
             } else {
                 this.logger.info("Watch for lease gracefully closed");
             }
-            this.watchRetryTimeout = setTimeout(() => this.watchLeaseObject(), 5000);
+            this.watchRetryTimeout = setTimeout(() => {
+                this.watchRetryTimeout = null;
+                void this.watchLeaseObject();
+            }, 5000);
         };
         const path = `/apis/coordination.k8s.io/v1/namespaces/${this.namespace}/leases`;
         try {
-            const request = await this.watch.watch(
+            request = await this.watch.watch(
                 path,
                 { fieldSelector: `metadata.name=${this.leaseName}` },
                 (type, apiObj) => {
-                    if (this.stopped || !apiObj || apiObj.metadata.name !== this.leaseName) return;
+                    if (this.stopped || ended) return;
+                    // ERROR events contain a Status, not a Lease, and may have no metadata.
+                    if (type === "ERROR") {
+                        reconnect(apiObj ?? new Error("Lease watch returned an ERROR event"));
+                        return;
+                    }
+                    if (!apiObj || apiObj.metadata?.name !== this.leaseName) return;
                     this.logger.debug(`Watch event type: ${type} for lease: ${this.leaseName}`);
                     switch (type) {
                         case "ADDED":
@@ -363,7 +377,8 @@ export class LeaderElectionService {
                 },
                 reconnect,
             );
-            if (this.stopped) request.abort();
+            // The SDK can call back before the request promise resolves.
+            if (this.stopped || ended) request.abort();
             else this.watchRequest = request;
         } catch (err) {
             reconnect(err);
